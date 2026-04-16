@@ -10,9 +10,14 @@ export SSHPASS="${KHADAS_PASSWORD:-CHANGE_ME}"
 
 echo "🚀 Starting Deployment to Khadas Edge 2 ($KHADAS_IP)..."
 
-# 0. Get API keys from local backend/.env
+# 0. Get API keys from local backend/.env and root .env
 GEMINI_KEY=$(grep GEMINI_API_KEY "$PROJECT_DIR/backend/.env" | cut -d'=' -f2 | tr -d '"')
 RESEND_KEY=$(grep RESEND_API_KEY "$PROJECT_DIR/backend/.env" | cut -d'=' -f2 | tr -d '"' 2>/dev/null || echo "")
+LITELLM_KEY=$(grep '^LITELLM_API_KEY=' "$PROJECT_DIR/.env" 2>/dev/null | cut -d'=' -f2 | tr -d '"' || echo "")
+if [ -z "$LITELLM_KEY" ]; then
+    echo "❌ LITELLM_API_KEY not found in $PROJECT_DIR/.env — aborting."
+    exit 1
+fi
 
 # 1. Install Docker on Khadas (if not present)
 echo "🐳 Installing Docker on Khadas..."
@@ -53,10 +58,12 @@ DATABASE_URL=postgresql://user:password@db:5432/arxiv_db
 PDF_SAVE_DIR=/app/data/pdfs
 CHROME_PATH=/usr/bin/google-chrome
 GEMINI_API_KEY=$GEMINI_KEY
+LITELLM_API_KEY=$LITELLM_KEY
 EOT
     # Pre-write API keys to root .env (DATA_DIR/DB_STORAGE appended by step 4)
     echo GEMINI_API_KEY=$GEMINI_KEY > ~/arxiv_assistant/.env
     echo RESEND_API_KEY=$RESEND_KEY >> ~/arxiv_assistant/.env
+    echo LITELLM_API_KEY=$LITELLM_KEY >> ~/arxiv_assistant/.env
     echo FRAMEWORK_IP=$FRAMEWORK_IP >> ~/arxiv_assistant/.env
 "
 
