@@ -46,3 +46,12 @@ Thumbs.db
 # Database backups
 backups/
 *.sql
+
+# Extra secret, log, and local agent rules
+*env.docker*
+.env.*
+!.env.example
+.gemini/
+.graphene/
+.agent/
+*.log
