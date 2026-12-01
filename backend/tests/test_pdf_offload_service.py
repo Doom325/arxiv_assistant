@@ -255,3 +255,64 @@ def test_concurrent_enospc_serializes_to_single_offload(tmp_path: Path, monkeypa
     assert statuses.count("already_freed") == 3, statuses
     assert all(r.space_available for r in results)
     assert server.rcat_calls == 1
+
+
+def test_broken_pipe_surfaces_rclone_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Early rclone exit on BrokenPipeError surfaces rclone's actual stderr, not a bare pipe error."""
+    _enable_offload(monkeypatch)
+    old1 = _make_pdf(tmp_path / "2512.00001.pdf", b"A" * 4096, age_days=30)
+
+    real_popen = subprocess.Popen
+    real_run = subprocess.run
+
+    class _EarlyExitRcatProc:
+        def __init__(self, stderr_fh) -> None:
+            self._stderr_fh = stderr_fh
+            self.returncode = 1
+            self.stdout = None
+            self.stderr = None
+
+            class _BrokenStdin:
+                def write(self, _data: bytes) -> int:
+                    stderr_fh.write(b"oauth2: token expired: invalid_grant\n")
+                    raise BrokenPipeError("Broken pipe")
+
+                def close(self) -> None:
+                    pass
+
+            self.stdin = _BrokenStdin()
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    def fake_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1] == "rcat":
+            return _EarlyExitRcatProc(kwargs["stderr"])
+        return real_popen(cmd, *args, **kwargs)
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == settings.RCLONE_BIN and cmd[1] == "mkdir":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(offload_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(offload_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(offload_mod.shutil, "disk_usage", lambda _p: _DiskUsage(100, 100, 0))
+
+    svc = PdfOffloadService()
+    res = svc.ensure_space(tmp_path, force=True)
+
+    assert res.status == "failed"
+    assert res.error is not None
+    assert "invalid_grant" in res.error
+    assert "exited early (1)" in res.error
+    assert old1.exists(), "Local PDF must not be deleted on broken pipe"

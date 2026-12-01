@@ -303,3 +303,22 @@ def test_download_step_marks_permanent_404_as_download_failed(monkeypatch):
     assert paper.is_downloaded is True
     assert paper.extracted_abstract == production_worker.DOWNLOAD_FAILED
     assert ("worker_download", "FAILED") in logged_jobs
+
+
+def test_log_offload_result_records_no_candidates_as_warning(monkeypatch):
+    """Benign no_candidates status logs WARNING rather than FAILED."""
+    from services.pdf_offload_service import OffloadResult
+
+    logged = []
+    monkeypatch.setattr(
+        production_worker,
+        "log_job",
+        lambda _db, name, status, details=None, error=None: logged.append((name, status, error)),
+    )
+
+    production_worker._log_offload_result(
+        None,
+        OffloadResult(status="no_candidates", error="No eligible local PDFs available to offload"),
+    )
+
+    assert logged == [("pdf_offload", "WARNING", "No eligible local PDFs available to offload")]

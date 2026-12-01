@@ -171,9 +171,14 @@ def _fetch_pending_paper_ids(db, batch_size: int) -> list[int]:
 
 def _log_offload_result(db, result: OffloadResult) -> None:
     """Persist a JobLog entry when an offload attempt ran or errored."""
-    if result.status not in {"offloaded", "failed", "no_candidates"}:
+    status_map = {
+        "offloaded": "SUCCESS",
+        "no_candidates": "WARNING",
+        "failed": "FAILED",
+    }
+    status = status_map.get(result.status)
+    if status is None:
         return
-    status = "SUCCESS" if result.status == "offloaded" else "FAILED"
     details = {
         "status": result.status,
         "files_archived": result.files_archived,

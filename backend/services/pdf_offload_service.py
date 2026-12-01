@@ -177,6 +177,24 @@ def _pump_and_hash(src: BinaryIO, dst: BinaryIO) -> tuple[int, str]:
     return total, md5.hexdigest()
 
 
+def _format_broken_pipe_error(
+    tar_proc: subprocess.Popen,
+    rclone_proc: subprocess.Popen,
+    tar_err: BinaryIO,
+    rclone_err: BinaryIO,
+    exc: BrokenPipeError,
+) -> RuntimeError:
+    """Surface captured rclone/tar stderr instead of a bare BrokenPipeError."""
+    _terminate_process(tar_proc)
+    try:
+        rclone_rc = rclone_proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _terminate_process(rclone_proc)
+        rclone_rc = rclone_proc.returncode
+    detail = _read_temp_stderr(rclone_err) or _read_temp_stderr(tar_err) or str(exc)
+    return RuntimeError(f"rclone rcat exited early ({rclone_rc}): {detail}")
+
+
 def _stream_tar_to_rclone(
     pdf_dir: Path,
     files_list_path: Path,
@@ -199,6 +217,8 @@ def _stream_tar_to_rclone(
         try:
             assert tar_proc.stdout is not None and rclone_proc.stdin is not None
             tar_bytes, local_md5 = _pump_and_hash(tar_proc.stdout, rclone_proc.stdin)
+        except BrokenPipeError as exc:
+            raise _format_broken_pipe_error(tar_proc, rclone_proc, tar_err, rclone_err, exc) from exc
         except Exception:
             _terminate_process(tar_proc)
             _terminate_process(rclone_proc)
