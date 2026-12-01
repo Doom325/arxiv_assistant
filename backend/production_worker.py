@@ -20,11 +20,14 @@ from sqlalchemy.orm import sessionmaker
 from models import Paper, JobLog, PaperEmbedding, PatternExperimentResult
 from taxonomy import PROMPT_VERSION as TAXONOMY_PROMPT_VERSION, validate_classification_output
 from core.pdf_utils import (
+    PdfDownloadError,
     get_local_pdf_path as _get_local_pdf_path,
     download_pdf as _download_pdf,
+    download_pdf_strict as _download_pdf_strict,
 )
 from core.text_utils import sanitize_text
 from services.citation_service import resolve_citations, backfill_citation_links
+from services.pdf_offload_service import OffloadResult, pdf_offload_service
 from services.pdf_service import (
     extract_text_from_pdf,
     extract_sections,
@@ -111,6 +114,11 @@ def download_pdf(url: str, arxiv_id: str) -> str:
     return _download_pdf(url, arxiv_id, PDF_DIR)
 
 
+def download_pdf_strict(url: str, arxiv_id: str) -> str:
+    """Strict download wrapper that raises PdfDownloadError on failure."""
+    return _download_pdf_strict(url, arxiv_id, PDF_DIR)
+
+
 def log_job(db, job_name, status, details=None, error=None):
     try:
         job = JobLog(
@@ -161,15 +169,78 @@ def _fetch_pending_paper_ids(db, batch_size: int) -> list[int]:
     return [row[0] for row in rows]
 
 
+def _log_offload_result(db, result: OffloadResult) -> None:
+    """Persist a JobLog entry when an offload attempt ran or errored."""
+    if result.status not in {"offloaded", "failed", "no_candidates"}:
+        return
+    status = "SUCCESS" if result.status == "offloaded" else "FAILED"
+    details = {
+        "status": result.status,
+        "files_archived": result.files_archived,
+        "files_removed": result.files_removed,
+        "freed_bytes": result.freed_bytes,
+        "remote_tar": result.remote_tar,
+        "md5": result.md5,
+    }
+    log_job(db, "pdf_offload", status, details, result.error)
+
+
+def _mark_download_failed(db, paper: Paper, error_msg: str) -> None:
+    """Permanently mark a paper whose PDF failed with a non-retryable error."""
+    paper.is_downloaded = True
+    paper.extracted_abstract = DOWNLOAD_FAILED
+    paper.extracted_introduction = DOWNLOAD_FAILED
+    db.commit()
+    log_job(db, "worker_download", "FAILED", {"arxiv_id": paper.arxiv_id}, error_msg)
+
+
+def _retry_after_offload(db, url: str, arxiv_id: str, exc: PdfDownloadError) -> tuple[str | None, str | None]:
+    """Run Drive offload on ENOSPC and retry the download once if space freed."""
+    result = pdf_offload_service.ensure_space(PDF_DIR, force=True)
+    _log_offload_result(db, result)
+    if not result.space_available:
+        reason = result.error or exc.message
+        logger.warning("Deferring %s: disk full and offload returned %s (%s)", arxiv_id, result.status, reason)
+        log_job(db, "worker_download", "DEFERRED", {"arxiv_id": arxiv_id, "offload_status": result.status}, reason)
+        return None, None
+
+    try:
+        return download_pdf_strict(url, arxiv_id), None
+    except PdfDownloadError as retry_exc:
+        if retry_exc.code == "pdf_disk_full" or retry_exc.retryable:
+            logger.warning("Deferring %s after offload retry (%s): %s", arxiv_id, retry_exc.code, retry_exc.message)
+            log_job(db, "worker_download", "DEFERRED", {"arxiv_id": arxiv_id, "code": retry_exc.code}, retry_exc.message)
+            return None, None
+        return None, retry_exc.message
+
+
+def _try_download_with_offload(db, url: str, arxiv_id: str) -> tuple[str | None, str | None]:
+    """Download a PDF, offloading old PDFs on ENOSPC. Returns (path, permanent_error)."""
+    try:
+        return download_pdf_strict(url, arxiv_id), None
+    except PdfDownloadError as exc:
+        if exc.code == "pdf_disk_full":
+            return _retry_after_offload(db, url, arxiv_id, exc)
+        if exc.retryable:
+            logger.warning("Deferring %s on retryable download error (%s): %s", arxiv_id, exc.code, exc.message)
+            log_job(db, "worker_download", "DEFERRED", {"arxiv_id": arxiv_id, "code": exc.code}, exc.message)
+            return None, None
+        return None, exc.message
+    except Exception as exc:
+        logger.error("Unexpected download error for %s: %s", arxiv_id, exc)
+        return None, str(exc)
+
+
 def _download_step(db, paper) -> str | None:
-    """Returns local PDF path or None if download failed (paper marked as failed)."""
+    """Return local PDF path, or None if deferred or permanently failed."""
     pdf_path = get_local_pdf_path(paper.arxiv_id)
     if pdf_path and paper.is_downloaded:
         return pdf_path
 
+    permanent_error: str | None = None
     if not pdf_path:
         url = paper.pdf_url or f"https://arxiv.org/pdf/{paper.arxiv_id}.pdf"
-        pdf_path = download_pdf(url, paper.arxiv_id)
+        pdf_path, permanent_error = _try_download_with_offload(db, url, paper.arxiv_id)
 
     if pdf_path:
         paper.is_downloaded = True
@@ -177,14 +248,8 @@ def _download_step(db, paper) -> str | None:
         log_job(db, "worker_download", "SUCCESS", {"arxiv_id": paper.arxiv_id})
         return pdf_path
 
-    paper.is_downloaded = True
-    paper.extracted_abstract = DOWNLOAD_FAILED
-    paper.extracted_introduction = DOWNLOAD_FAILED
-    db.commit()
-    log_job(
-        db, "worker_download", "FAILED",
-        {"arxiv_id": paper.arxiv_id}, "Download failed / 404",
-    )
+    if permanent_error is not None:
+        _mark_download_failed(db, paper, permanent_error)
     return None
 
 
@@ -398,9 +463,12 @@ def _process_paper(paper_id: int, processor: PDFProcessorLite) -> str:
 
         pdf_path = _download_step(db, paper)
         if not pdf_path:
-            return f"download_failed:{arxiv_id}"
+            if paper.extracted_abstract == DOWNLOAD_FAILED:
+                return f"download_failed:{arxiv_id}"
+            return f"deferred:{arxiv_id}"
 
-        _extract_step(db, paper, processor, pdf_path)
+        with pdf_offload_service.track_active_pdf(pdf_path):
+            _extract_step(db, paper, processor, pdf_path)
         _search_embedding_step(db, paper)
         _classify_step(db, paper)
 
@@ -421,6 +489,20 @@ def _process_paper(paper_id: int, processor: PDFProcessorLite) -> str:
         db.close()
 
 
+def _maybe_proactive_offload() -> None:
+    """Reclaim disk space to Google Drive before dispatching a batch if low."""
+    if not settings.PDF_OFFLOAD_ENABLED or pdf_offload_service.has_sufficient_space(PDF_DIR):
+        return
+    db = SessionLocal()
+    try:
+        result = pdf_offload_service.ensure_space(PDF_DIR, force=False)
+        _log_offload_result(db, result)
+    except Exception as offload_err:
+        logger.error(f"Proactive PDF offload check failed: {offload_err}")
+    finally:
+        db.close()
+
+
 def run_worker():
     logger.info("🚀 Starting Production Worker (Lite Mode, parallel).")
     logger.info(f"DB: {DB_URL}")
@@ -429,7 +511,8 @@ def run_worker():
         f"Concurrency: workers={settings.WORKER_CONCURRENCY} "
         f"llm_cap={settings.WORKER_LLM_CONCURRENCY} "
         f"batch={settings.WORKER_BATCH_SIZE} "
-        f"backlog_days={settings.WORKER_BACKLOG_DAYS or 'unlimited'}"
+        f"backlog_days={settings.WORKER_BACKLOG_DAYS or 'unlimited'} "
+        f"offload={settings.PDF_OFFLOAD_ENABLED}"
     )
 
     processor = PDFProcessorLite()
@@ -440,6 +523,8 @@ def run_worker():
 
     try:
         while True:
+            _maybe_proactive_offload()
+
             db = SessionLocal()
             try:
                 paper_ids = _fetch_pending_paper_ids(db, settings.WORKER_BATCH_SIZE)
@@ -462,12 +547,14 @@ def run_worker():
                 executor.submit(_process_paper, pid, processor): pid
                 for pid in paper_ids
             }
-            ok = failed = 0
+            ok = failed = deferred = 0
             for fut in as_completed(futures):
                 try:
                     outcome = fut.result()
                     if outcome.startswith("ok:"):
                         ok += 1
+                    elif outcome.startswith("deferred:"):
+                        deferred += 1
                     else:
                         failed += 1
                 except Exception as e:
@@ -476,10 +563,17 @@ def run_worker():
 
             elapsed = time.time() - batch_start
             logger.info(
-                f"Batch complete: ok={ok} failed/skipped={failed} "
+                f"Batch complete: ok={ok} deferred={deferred} failed/skipped={failed} "
                 f"in {elapsed:.1f}s ({elapsed/max(len(paper_ids),1):.1f}s/paper)"
             )
-            time.sleep(settings.WORKER_BATCH_PAUSE_SECONDS)
+            if ok == 0 and deferred > 0:
+                logger.warning(
+                    "All papers in batch deferred (disk full or transient error); "
+                    f"backing off {settings.WORKER_DISK_FULL_BACKOFF_SECONDS}s"
+                )
+                time.sleep(settings.WORKER_DISK_FULL_BACKOFF_SECONDS)
+            else:
+                time.sleep(settings.WORKER_BATCH_PAUSE_SECONDS)
     finally:
         # cancel_futures=True prevents shutdown from blocking on stuck LLM
         # calls when the worker process is terminated.

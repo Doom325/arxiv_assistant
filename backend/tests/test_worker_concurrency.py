@@ -188,3 +188,118 @@ def test_one_paper_failure_does_not_break_batch(monkeypatch):
     errored = [o for o in outcomes if o.startswith("error:")]
     assert len(errored) == len(poisoned), outcomes
     assert len(ok) == len(papers) - len(poisoned), outcomes
+
+
+def test_download_step_offloads_and_retries_on_disk_full(monkeypatch):
+    """ENOSPC triggers Google Drive offload and retries the download transparently."""
+    from core.pdf_utils import PdfDownloadError
+    from services.pdf_offload_service import OffloadResult
+
+    paper = _FakePaper(1, "2611.00001")
+    paper.is_downloaded = False
+    paper.extracted_abstract = None
+    db = _FakeSession({1: paper})
+    logged_jobs = []
+    attempts = {"n": 0}
+
+    def fake_strict(url, arxiv_id):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise PdfDownloadError("No space left", code="pdf_disk_full", retryable=False)
+        return "/tmp/2611.00001.pdf"
+
+    monkeypatch.setattr(production_worker, "get_local_pdf_path", lambda _aid: None)
+    monkeypatch.setattr(production_worker, "download_pdf_strict", fake_strict)
+    monkeypatch.setattr(
+        production_worker.pdf_offload_service,
+        "ensure_space",
+        lambda _dir, force=False: OffloadResult(
+            status="offloaded", files_archived=10, files_removed=10, freed_bytes=5_000_000_000,
+            remote_tar="gdrive:ArxivAssistantBackups/auto_offload_test.tar", md5="abc123",
+        ),
+    )
+    monkeypatch.setattr(
+        production_worker,
+        "log_job",
+        lambda _db, name, status, details=None, error=None: logged_jobs.append((name, status)),
+    )
+
+    path = production_worker._download_step(db, paper)
+
+    assert path == "/tmp/2611.00001.pdf"
+    assert attempts["n"] == 2
+    assert paper.is_downloaded is True
+    assert paper.extracted_abstract is None
+    assert ("pdf_offload", "SUCCESS") in logged_jobs
+    assert ("worker_download", "SUCCESS") in logged_jobs
+
+
+def test_download_step_defers_without_poisoning_when_offload_fails(monkeypatch):
+    """If offload fails on ENOSPC, paper stays pending (not stamped [DOWNLOAD FAILED])."""
+    from core.pdf_utils import PdfDownloadError
+    from services.pdf_offload_service import OffloadResult
+
+    paper = _FakePaper(2, "2611.00002")
+    paper.is_downloaded = False
+    paper.extracted_abstract = None
+    db = _FakeSession({2: paper})
+    logged_jobs = []
+
+    monkeypatch.setattr(production_worker, "get_local_pdf_path", lambda _aid: None)
+    monkeypatch.setattr(
+        production_worker,
+        "download_pdf_strict",
+        lambda _u, _a: (_ for _ in ()).throw(
+            PdfDownloadError("No space left", code="pdf_disk_full", retryable=False)
+        ),
+    )
+    monkeypatch.setattr(
+        production_worker.pdf_offload_service,
+        "ensure_space",
+        lambda _dir, force=False: OffloadResult(status="failed", error="rclone unreachable"),
+    )
+    monkeypatch.setattr(
+        production_worker,
+        "log_job",
+        lambda _db, name, status, details=None, error=None: logged_jobs.append((name, status)),
+    )
+
+    path = production_worker._download_step(db, paper)
+
+    assert path is None
+    assert paper.is_downloaded is False
+    assert paper.extracted_abstract is None
+    assert ("pdf_offload", "FAILED") in logged_jobs
+    assert ("worker_download", "DEFERRED") in logged_jobs
+
+
+def test_download_step_marks_permanent_404_as_download_failed(monkeypatch):
+    """Non-retryable upstream 404 still stamps [DOWNLOAD FAILED] so it does not loop."""
+    from core.pdf_utils import PdfDownloadError
+
+    paper = _FakePaper(3, "2611.00003")
+    paper.is_downloaded = False
+    paper.extracted_abstract = None
+    db = _FakeSession({3: paper})
+    logged_jobs = []
+
+    monkeypatch.setattr(production_worker, "get_local_pdf_path", lambda _aid: None)
+    monkeypatch.setattr(
+        production_worker,
+        "download_pdf_strict",
+        lambda _u, _a: (_ for _ in ()).throw(
+            PdfDownloadError("arXiv returned HTTP 404", code="pdf_http_error", retryable=False, http_status=404)
+        ),
+    )
+    monkeypatch.setattr(
+        production_worker,
+        "log_job",
+        lambda _db, name, status, details=None, error=None: logged_jobs.append((name, status)),
+    )
+
+    path = production_worker._download_step(db, paper)
+
+    assert path is None
+    assert paper.is_downloaded is True
+    assert paper.extracted_abstract == production_worker.DOWNLOAD_FAILED
+    assert ("worker_download", "FAILED") in logged_jobs
