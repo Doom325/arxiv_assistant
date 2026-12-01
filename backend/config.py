@@ -60,6 +60,18 @@ class Settings(BaseSettings):
     WORKER_BACKLOG_DAYS: int = 0        # 0 = no date filter (process full backlog); >0 = recent-N-days only
     WORKER_IDLE_SLEEP_SECONDS: int = 30 # Sleep when nothing to process
     WORKER_BATCH_PAUSE_SECONDS: int = 2 # Brief pause between batches
+    WORKER_DISK_FULL_BACKOFF_SECONDS: int = 60 # Pause between batches if disk full & offload unavailable
+
+    # Automatic Google Drive PDF offload (streams verified .tar archives via rclone
+    # and removes only MD5-verified local PDFs to keep PDF_SAVE_DIR from filling).
+    PDF_OFFLOAD_ENABLED: bool = False
+    PDF_OFFLOAD_REMOTE: str = "gdrive:ArxivAssistantBackups"
+    PDF_MIN_FREE_GB: float = 20.0
+    PDF_OFFLOAD_BATCH_GB: float = 5.0
+    PDF_OFFLOAD_MIN_AGE_DAYS: int = 7
+    PDF_OFFLOAD_DRIVE_CHUNK_SIZE: str = "32M"
+    PDF_OFFLOAD_FAILURE_COOLDOWN_SECONDS: int = 300
+    RCLONE_BIN: str = "rclone"
 
     # Summarization concurrency guard. A POST to /papers/{id}/summarize is
     # rejected with 409 if another attempt is already pending/running and was

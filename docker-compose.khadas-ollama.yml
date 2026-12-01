@@ -42,6 +42,9 @@ services:
                   replicas: 0
 
       worker:
+            volumes:
+                  # Read-write so rclone can persist refreshed Google Drive OAuth tokens
+                  - "${RCLONE_CONFIG_DIR:-/home/khadas/.config/rclone}:/root/.config/rclone"
             environment:
                   - DATABASE_URL=postgresql://user:password@db:5432/arxiv_db
                   - PDF_SAVE_DIR=/app/data
@@ -55,3 +58,9 @@ services:
                   - LLM_CLASSIFICATION_MODEL=nemotron3:nano
                   - ENTITY_EXTRACTION_PROVIDER=llm
                   - GEMINI_API_KEY=${GEMINI_API_KEY}
+                  # Automatic Google Drive PDF offload when disk is low or full
+                  - PDF_OFFLOAD_ENABLED=${PDF_OFFLOAD_ENABLED:-true}
+                  - PDF_OFFLOAD_REMOTE=${PDF_OFFLOAD_REMOTE:-gdrive:ArxivAssistantBackups}
+                  - PDF_MIN_FREE_GB=${PDF_MIN_FREE_GB:-20}
+                  - PDF_OFFLOAD_BATCH_GB=${PDF_OFFLOAD_BATCH_GB:-5}
+                  - PDF_OFFLOAD_MIN_AGE_DAYS=${PDF_OFFLOAD_MIN_AGE_DAYS:-7}
